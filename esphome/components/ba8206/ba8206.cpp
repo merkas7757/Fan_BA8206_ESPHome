@@ -52,6 +52,10 @@ void FanBA8206::setup()
 void FanBA8206::dump_config()
 {
   LOG_FAN(TAG, "BA8206 Wall Fan", this);
+  ESP_LOGCONFIG(TAG, "  I2C Address: 0x%02X", this->address_);
+  ESP_LOGCONFIG(TAG, "  Poll Interval: %d ms", this->interval_ms_);
+  ESP_LOGCONFIG(TAG, "  Independent On/Off: %s", this->independent_onoff_ ? "true" : "false");
+  ESP_LOGCONFIG(TAG, "  Boot Off: %s", this->boot_off_ ? "true" : "false");
 }
 
 void FanBA8206::update_state()
@@ -154,8 +158,13 @@ void FanBA8206::update_state()
       if (this->fan_state_.mode != mode)
       {
         this->fan_state_.mode = mode;
-        // this->preset_mode = FANMODE_STR[static_cast<uint8_t>(this->fan_state_.mode)];
-        this->set_preset_mode_(FANMODE_STR[static_cast<uint8_t>(this->fan_state_.mode)]);
+        // mode is decoded from the LED matrix and is always one of OFF/NORMAL/NATURE/SLEEP
+        // here, but guard against FAN8206_MODE_INVALID so a future decode change can never
+        // index FANMODE_STR out of bounds.
+        if (static_cast<uint8_t>(this->fan_state_.mode) < FANMODE_COUNT)
+        {
+          this->set_preset_mode_(FANMODE_STR[static_cast<uint8_t>(this->fan_state_.mode)]);
+        }
         state_change = true;
       }
 
@@ -189,9 +198,14 @@ void FanBA8206::loop()
 
 void FanBA8206::write_gpio(uint16_t value)
 {
+  // PCF8575 write: byte 0 = port 0 (P00-P07), byte 1 = port 1 (P10-P17). The chip inputs
+  // are active-low, so each byte is the inverted bit pattern. Write the low byte as
+  // ~(value) and the high byte as ~(value >> 8). The previous form `~value >> 8` relied on
+  // integer promotion to a 32-bit signed int plus implementation-defined arithmetic right
+  // shift before truncation; this form is explicit and portable.
   uint8_t data[2];
-  data[0] = ~value;
-  data[1] = ~value >> 8;
+  data[0] = static_cast<uint8_t>(~value);
+  data[1] = static_cast<uint8_t>(~(value >> 8));
   if (this->write(data, 2) != i2c::ERROR_OK) {
     ESP_LOGW(TAG, "I2C write error!");
   }
@@ -199,7 +213,7 @@ void FanBA8206::write_gpio(uint16_t value)
 
 void FanBA8206::process_command()
 {
-  if (this->button_queue.size() == 0)
+  if (this->button_queue.empty())
   {
     this->update_state();
     this->processing = false;
@@ -208,12 +222,12 @@ void FanBA8206::process_command()
 
   uint8_t button_pressed = this->button_queue.front();
   this->write_gpio( 1 << button_pressed );
-  this->set_timeout("button_off", 
+  this->set_timeout("button_off",
                     50,
                     [this]() {
                       this->write_gpio(0);
                       this->button_queue.pop_front();
-                      if (this->button_queue.size() > 0)
+                      if (!this->button_queue.empty())
                       {
                         this->set_timeout(
                           "button_on",
@@ -286,10 +300,21 @@ void FanBA8206::control(const fan::FanCall &call)
   {
     if (call.get_preset_mode() != this->get_preset_mode())
     {
-      uint8_t curr_preset_id = FANMODE_ID[this->get_preset_mode()];
-      uint8_t new_preset_id = FANMODE_ID[call.get_preset_mode()];
-      new_preset_id = new_preset_id < curr_preset_id ? new_preset_id + 3 : new_preset_id;
-      this->button_queue.insert(this->button_queue.end(), new_preset_id-curr_preset_id, FAN8206_BUTTON_MODE);
+      uint8_t curr_preset_id = fanmode_id_from_str(this->get_preset_mode().c_str());
+      uint8_t new_preset_id = fanmode_id_from_str(call.get_preset_mode());
+      // Reject unknown preset names instead of driving a bogus press count. Previously the
+      // std::map silently returned 0 (OFF) for a miss, which could enqueue a huge number of
+      // MODE presses (new_id - 0) or, with a stale current preset, underflow the count.
+      if (curr_preset_id != FAN8206_MODE_INVALID && new_preset_id != FAN8206_MODE_INVALID)
+      {
+        new_preset_id = new_preset_id < curr_preset_id ? new_preset_id + 3 : new_preset_id;
+        this->button_queue.insert(this->button_queue.end(), new_preset_id - curr_preset_id, FAN8206_BUTTON_MODE);
+      }
+      else
+      {
+        ESP_LOGW(TAG, "Unknown preset mode: curr='%s' new='%s'",
+                 this->get_preset_mode().c_str(), call.get_preset_mode());
+      }
     }
   }
 
@@ -333,9 +358,16 @@ void FanBA8206SetTimer::press_action()
   if (this->fan_->state)
   {
     this->fan_->button_queue.push_back(FAN8206_BUTTON_TIMER);
-    // start processing
-    this->fan_->processing = true;
-    this->fan_->process_command();
+    // Only kick the command pump if it isn't already running. Previously this always set
+    // processing=true and called process_command(), which — if a speed/mode sequence was
+    // already mid-flight — wrote the timer button's GPIO while another button's pulse was
+    // still active, corrupting the BA8206 input. When already processing, the running pump
+    // drains the newly-queued TIMER button on its own.
+    if (!this->fan_->processing)
+    {
+      this->fan_->processing = true;
+      this->fan_->process_command();
+    }
   }
 }
 

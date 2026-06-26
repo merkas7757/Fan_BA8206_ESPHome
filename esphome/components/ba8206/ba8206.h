@@ -17,7 +17,8 @@
 #pragma once
 
 #include <deque>
-#include <map>
+#include <cstdint>
+#include <string>
 
 #include "esphome/core/component.h"
 #include "esphome/components/fan/fan.h"
@@ -71,19 +72,34 @@ struct FanState {
 #define STR_FANMODE_NATURE  "🍃 Nature"
 #define STR_FANMODE_SLEEP   "💤 Sleep"
 
-static std::map<uint8_t, std::string> FANMODE_STR = {
-  {FAN8206_MODE_OFF, STR_FANMODE_OFF},
-  {FAN8206_MODE_NORMAL, STR_FANMODE_NORMAL},
-  {FAN8206_MODE_NATURE, STR_FANMODE_NATURE},
-  {FAN8206_MODE_SLEEP, STR_FANMODE_SLEEP}
+// Preset-mode display names, indexed by FanMode (OFF/NORMAL/NATURE/SLEEP).
+// Replaces the previous std::map (heap allocation per translation unit + silent
+// default-construct-on-miss footgun: a lookup miss used to yield 0 == OFF, which
+// then drove spurious "press MODE N times" sequences in control()). The array is
+// bounded to the valid mode range; use fanmode_id_from_str() for the reverse map.
+static const char *const FANMODE_STR[] = {
+  STR_FANMODE_OFF,
+  STR_FANMODE_NORMAL,
+  STR_FANMODE_NATURE,
+  STR_FANMODE_SLEEP,
 };
+static constexpr uint8_t FANMODE_COUNT = 4;
 
-static std::map<std::string, uint8_t> FANMODE_ID = {
-  {STR_FANMODE_OFF, FAN8206_MODE_OFF},
-  {STR_FANMODE_NORMAL, FAN8206_MODE_NORMAL},
-  {STR_FANMODE_NATURE, FAN8206_MODE_NATURE},
-  {STR_FANMODE_SLEEP, FAN8206_MODE_SLEEP}
-};
+// Reverse lookup: preset-mode name -> FanMode id. Accepts a raw C string (both
+// FanCall::get_preset_mode() returns const char *, and Fan::get_preset_mode() returns a
+// StringRef whose .c_str() is a const char *) and tolerates nullptr. Returns
+// FAN8206_MODE_INVALID when the name is null or not one of the supported preset modes.
+inline uint8_t fanmode_id_from_str(const char *name) {
+  if (name == nullptr) {
+    return FAN8206_MODE_INVALID;
+  }
+  for (uint8_t i = 0; i < FANMODE_COUNT; i++) {
+    if (std::string(name) == FANMODE_STR[i]) {
+      return i;
+    }
+  }
+  return FAN8206_MODE_INVALID;
+}
 
 #define STR_FANTIMER_NONE_STR    "---"
 #define STR_FANTIMER_0_5H_STR    "0.5h"
@@ -181,6 +197,10 @@ public:
 
 protected:
   void control(const fan::FanCall &call) override;
+  // Exposed at protected scope (rather than private) so the host unit tests can drive the
+  // LED-matrix decode directly via a test subclass; at runtime only loop()/process_command()
+  // call it, so this is not part of the public API.
+  void update_state();
 
 private:
   fan::FanTraits traits_;
@@ -197,7 +217,6 @@ private:
   FanBA8206SetTimer *fan_settimer_{nullptr};
 
   void write_gpio(uint16_t value);
-  void update_state();
 };
 
 }  // namespace ba8206

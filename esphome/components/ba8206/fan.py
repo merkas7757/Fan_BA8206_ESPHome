@@ -23,7 +23,9 @@ from esphome.const import (
 )
 
 DEPENDENCIES = ["i2c"]
-AUTO_LOAD = ["fan", "remote_base", "i2c", "text_sensor", "button"]
+# ba8206 is controlled through a PCF8575 GPIO expander over I2C, not IR, so there is no
+# remote_base dependency (the previous AUTO_LOAD entry pulled it in needlessly).
+AUTO_LOAD = ["fan", "i2c", "text_sensor", "button"]
 
 ba8206_ns = cg.esphome_ns.namespace('ba8206')
 FanBA8206 = ba8206_ns.class_(
